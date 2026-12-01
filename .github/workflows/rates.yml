@@ -1,0 +1,61 @@
+name: Курсы банков Минска
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: publish-rates
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # A queued run must start from the latest committed rates.
+          ref: main
+      - name: Проверить парсер
+        run: python3 -m unittest -v
+      - name: Обновить курсы банков
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          BANK_RATES_URL: ${{ secrets.BANK_RATES_URL }}
+          BANK_RATES_LAYOUT: ${{ secrets.BANK_RATES_LAYOUT }}
+        run: python3 update_rates.py
+      - name: Сохранить последний успешный снимок
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/index.html
+          if ! git diff --cached --quiet; then
+            git commit -m "Обновление банковских курсов"
+            git push origin HEAD:main
+          fi
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: public
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: deployment
