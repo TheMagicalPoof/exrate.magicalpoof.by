@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError, URLError
 
+from bank_feeds import belarusbank_rates, rrb_rates
 import update_rates
 from update_rates import DESTINATION, ConfigurationError, TableLayout, parse_rates, update
 
@@ -50,13 +51,17 @@ class FeedTests(unittest.TestCase):
         self.assertTrue(banks)
         self.assertEqual(len(banks), len({bank["id"] for bank in banks}))
         for bank in banks:
-            self.assertEqual(set(bank), {"id", "name", "rates"})
+            self.assertEqual(set(bank) - {"updatedAt"}, {"id", "name", "rates"})
+            if "updatedAt" in bank:
+                self.assertIsInstance(bank["updatedAt"], int)
+                self.assertGreater(bank["updatedAt"], 1_000_000_000_000)
             self.assertRegex(bank["id"], r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
             self.assertTrue(bank["id"].strip() and bank["name"].strip())
             self.assertEqual(bank["rates"]["BYN"], {"buy": 1, "sell": 1})
-            for currency in ("USD", "EUR", "RUB"):
-                for side in ("buy", "sell"):
-                    value = bank["rates"][currency][side]
+            self.assertTrue({"USD", "EUR", "RUB"} <= bank["rates"].keys())
+            for currency, quote in bank["rates"].items():
+                self.assertRegex(currency, r"^[A-Z]{3}$")
+                for value in (quote["buy"], quote["sell"]):
                     self.assertTrue(math.isfinite(value) and value > 0)
 
     def test_normalizes_source_values_and_excludes_ads_incomplete_and_branch_rows(self):
@@ -126,6 +131,41 @@ class FeedTests(unittest.TestCase):
             update(path, fetch=lambda *args, **kwargs: io.BytesIO(table.encode()))
             self.assertNotIn("<", path.read_text(encoding="utf-8"))
             self.assertEqual(json.loads(path.read_bytes())["banks"][0]["name"], "Банк <А>")
+
+    def test_supplemental_quotes_use_city_cash_rates_per_currency_unit(self):
+        branches = [{"name": "Минск", "CNY_in": "4.5", "CNY_out": "4.8", "PLN_in": "7", "PLN_out": "7.5"},
+                    {"name": "Минск", "CNY_in": "4.4", "CNY_out": "4.6", "PLN_in": "0", "PLN_out": "0"},
+                    {"name": "Брест", "CNY_in": "4", "CNY_out": "5"}]
+        rates = belarusbank_rates(json.dumps(branches))
+        self.assertAlmostEqual(rates["CNY"]["buy"], .44)
+        self.assertEqual(rates["CNY"]["sell"], .48)
+        self.assertEqual(rates["PLN"], {"buy": .7, "sell": .75})
+        xml = '<currency><filials><filial><city>Минск</city><rates>' \
+            '<value iso="PLN" buy="7" sell="7.5" scale="10"/>' \
+            '<value iso="CNY" buy="5" sell="4" scale="10"/>' \
+            '</rates></filial></filials></currency>'
+        self.assertEqual(rrb_rates(xml), {"PLN": {"buy": .7, "sell": .75}})
+
+    def test_a_supplement_can_update_one_bank_when_the_primary_table_is_unavailable(self):
+        row = {"name": "Минск", "USD_in": "3", "USD_out": "3.1", "EUR_in": "3.2", "EUR_out": "3.3",
+               "RUB_in": "3.2", "RUB_out": "3.6", "PLN_in": "7", "PLN_out": "7.5"}
+        url = "https://example.invalid/bank"
+
+        def fetch(request, timeout):
+            if request.full_url == url:
+                return io.BytesIO(json.dumps([row]).encode())
+            raise TimeoutError()
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "index.html"
+            previous = update(path, fetch=lambda *a, **k: io.BytesIO(page(bank()).encode()))
+            with patch.dict(os.environ, {"BANK_EXTRA_FEEDS": json.dumps({"belarusbank": url})}):
+                current = update(path, fetch=fetch, sleep=lambda _: None)
+            self.assertEqual(current["updatedAt"], previous["updatedAt"])
+            self.assertEqual(current["banks"][0], previous["banks"][0])
+            self.assertEqual(current["banks"][1]["rates"]["PLN"], {"buy": .7, "sell": .75})
+            self.assertGreaterEqual(current["banks"][1]["updatedAt"], current["updatedAt"])
+            self.assertEqual(json.loads(path.read_bytes()), current)
 
     def test_requires_layout_and_https_url_before_any_network_request(self):
         cases = [("BANK_RATES_LAYOUT", ""), ("BANK_RATES_LAYOUT", "{}"), ("BANK_RATES_URL", ""),

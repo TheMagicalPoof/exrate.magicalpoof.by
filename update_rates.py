@@ -14,6 +14,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from bank_feeds import configured_feeds, bank_updates
+
 
 DESTINATION = Path(__file__).parent / "public" / "index.html"
 CURRENCIES = ("USD", "EUR", "RUB")
@@ -193,12 +195,26 @@ def fetch_table(request, fetch, sleep):
 def update(destination=DESTINATION, fetch=urlopen, sleep=time.sleep):
     url = feed_url()
     layout = TableLayout.from_env()
+    extra_feeds = configured_feeds()
     request = Request(url, headers={
         "User-Agent": "exrate.magicalpoof.by/1.0 (+https://exrate.magicalpoof.by/)",
         "Accept": "text/html",
     })
-    html = fetch_table(request, fetch, sleep)
-    snapshot = parse_rates(html.decode("utf-8-sig"), layout)
+    try:
+        html = fetch_table(request, fetch, sleep)
+        snapshot = parse_rates(html.decode("utf-8-sig"), layout)
+    except (OSError, ValueError, IncompleteRead) as error:
+        extra_banks = bank_updates(extra_feeds, fetch)
+        if not extra_banks or not destination.is_file():
+            raise
+        snapshot = json.loads(destination.read_bytes())
+        print(f"Основная таблица недоступна ({type(error).__name__}). Сохранены курсы остальных банков.")
+    else:
+        extra_banks = bank_updates(extra_feeds, fetch)
+    if extra_banks:
+        banks = {bank["id"]: bank for bank in snapshot["banks"]}
+        banks.update(extra_banks)
+        snapshot["banks"] = list(banks.values())
     # Replace the previous file only after the entire response has been validated and written.
     temp = NamedTemporaryFile(dir=destination.parent, delete=False, mode="w", encoding="utf-8", newline="\n")
     pending = Path(temp.name)

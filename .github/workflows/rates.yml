@@ -31,6 +31,7 @@ jobs:
         env:
           BANK_RATES_URL: ${{ secrets.BANK_RATES_URL }}
           BANK_RATES_LAYOUT: ${{ secrets.BANK_RATES_LAYOUT }}
+          BANK_EXTRA_FEEDS: ${{ secrets.BANK_EXTRA_FEEDS }}
         run: python3 update_rates.py
       - name: Сохранить последний успешный снимок
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
