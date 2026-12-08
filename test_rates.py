@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stderr
 from dataclasses import asdict
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError, URLError
 
 import update_rates
@@ -80,14 +80,44 @@ class FeedTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_bytes()), first)
             for html in invalid:
                 with self.subTest(html=html):
+                    fetch = Mock(return_value=io.BytesIO(html.encode()))
+                    sleep = Mock()
                     with self.assertRaises(ValueError):
-                        update(path, fetch=lambda *args, **kwargs: io.BytesIO(html.encode()))
+                        update(path, fetch=fetch, sleep=sleep)
+                    fetch.assert_called_once()
+                    sleep.assert_not_called()
                     self.assertEqual(json.loads(path.read_bytes()), first)
-            def unavailable(*args, **kwargs):
-                raise TimeoutError()
+            unavailable = Mock(side_effect=TimeoutError())
+            sleep = Mock()
             with self.assertRaises(TimeoutError):
-                update(path, fetch=unavailable)
+                update(path, fetch=unavailable, sleep=sleep)
+            self.assertEqual(unavailable.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
             self.assertEqual(json.loads(path.read_bytes()), first)
+
+    def test_transient_network_failures_retry_and_then_publish(self):
+        response = io.BytesIO(page(bank()).encode())
+        fetch = Mock(side_effect=[URLError(ConnectionResetError()), HTTPError("", 503, "", {}, None), response])
+        sleep = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "index.html"
+            snapshot = update(path, fetch=fetch, sleep=sleep)
+            self.assertEqual(json.loads(path.read_bytes()), snapshot)
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [call(delay) for delay in update_rates.RETRY_DELAYS])
+        self.assertLess(fetch.call_count * update_rates.FETCH_TIMEOUT + sum(update_rates.RETRY_DELAYS), 300)
+
+    def test_retries_http_429_but_not_404(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "index.html"
+            fetch = Mock(side_effect=[HTTPError("", code, "", {}, None) for code in (429, 404)])
+            sleep = Mock()
+            with self.assertRaises(HTTPError) as caught:
+                update(path, fetch=fetch, sleep=sleep)
+            self.assertEqual(caught.exception.code, 404)
+            self.assertEqual(fetch.call_count, 2)
+            sleep.assert_called_once()
+            self.assertFalse(path.exists())
 
     def test_index_preserves_literal_markup_in_bank_names_as_json_text(self):
         table = page(bank()).replace('alt="Тестовый банк"', 'alt="Банк &lt;А&gt;"')

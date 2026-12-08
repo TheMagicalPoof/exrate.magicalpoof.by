@@ -2,13 +2,15 @@ import json
 import math
 import os
 import re
+import socket
 import sys
 import time
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from http.client import IncompleteRead
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
@@ -16,6 +18,8 @@ from urllib.request import Request, urlopen
 DESTINATION = Path(__file__).parent / "public" / "index.html"
 CURRENCIES = ("USD", "EUR", "RUB")
 SIDES = ("buy", "sell")
+FETCH_TIMEOUT = 40
+RETRY_DELAYS = (3, 10)
 
 
 class ConfigurationError(ValueError):
@@ -163,15 +167,38 @@ def parse_rates(html, layout):
     return {"updatedAt": time.time_ns() // 1_000_000, "banks": list(table.banks.values())}
 
 
-def update(destination=DESTINATION, fetch=urlopen):
+def transient_network_error(error):
+    if isinstance(error, HTTPError):
+        return error.code == 429 or 500 <= error.code < 600
+    if isinstance(error, URLError):
+        error = error.reason
+    if isinstance(error, socket.gaierror):
+        return error.errno == socket.EAI_AGAIN
+    return isinstance(error, (TimeoutError, ConnectionError, IncompleteRead))
+
+
+def fetch_table(request, fetch, sleep):
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            with fetch(request, timeout=FETCH_TIMEOUT) as response:
+                return response.read()
+        except (OSError, IncompleteRead) as error:
+            if isinstance(error, HTTPError):
+                error.close()
+            if attempt == len(RETRY_DELAYS) or not transient_network_error(error):
+                raise
+            sleep(RETRY_DELAYS[attempt])
+
+
+def update(destination=DESTINATION, fetch=urlopen, sleep=time.sleep):
     url = feed_url()
     layout = TableLayout.from_env()
     request = Request(url, headers={
         "User-Agent": "exrate.magicalpoof.by/1.0 (+https://exrate.magicalpoof.by/)",
         "Accept": "text/html",
     })
-    with fetch(request, timeout=30) as response:
-        snapshot = parse_rates(response.read().decode("utf-8-sig"), layout)
+    html = fetch_table(request, fetch, sleep)
+    snapshot = parse_rates(html.decode("utf-8-sig"), layout)
     # Replace the previous file only after the entire response has been validated and written.
     temp = NamedTemporaryFile(dir=destination.parent, delete=False, mode="w", encoding="utf-8", newline="\n")
     pending = Path(temp.name)
